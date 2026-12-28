@@ -1,0 +1,12 @@
+[book]
+title = "repo-prune"
+authors = ["Kit So"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = "https://github.com/kitckso/repo-prune"
+edit-url-template = "https://github.com/kitckso/repo-prune/edit/main/docs/src/{path}"
