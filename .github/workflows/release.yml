@@ -8,10 +8,10 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Publish to crates.io
         run: cargo publish
@@ -35,10 +35,10 @@ jobs:
             asset: repo-prune-windows-x86_64.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@v2
 
       - name: Build release binary
         run: cargo build --release
@@ -52,7 +52,7 @@ jobs:
         run: Copy-Item target/release/repo-prune.exe "${{ matrix.asset }}"
 
       - name: Upload binary
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: ${{ matrix.asset }}
           body: See [CHANGELOG.md](https://github.com/kitckso/repo-prune/blob/main/CHANGELOG.md) for details.
