@@ -20,8 +20,6 @@ cargo run --release -- ~/code
 
 ## From Crates.io
 
-Once published:
-
 ```sh
 cargo install repo-prune
 ```

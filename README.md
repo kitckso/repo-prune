@@ -6,6 +6,7 @@
 UI.**
 
 [![CI](https://github.com/kitckso/repo-prune/actions/workflows/ci.yml/badge.svg)](https://github.com/kitckso/repo-prune/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/repo-prune)](https://crates.io/crates/repo-prune)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Docs](https://img.shields.io/badge/docs-repo--prune-3fb950.svg)](https://kitckso.github.io/repo-prune/docs/)
 [![Rust](https://img.shields.io/badge/rust-1.88+-dea584.svg)](https://www.rust-lang.org)
@@ -42,9 +43,9 @@ with `/`. [Static screenshot](./assets/demo.png)._
 ## Install
 
 ```sh
+cargo install repo-prune
+# or from source
 cargo install --path .
-# or run directly
-cargo run --release -- ~/code
 ```
 
 ## Usage
