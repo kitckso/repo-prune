@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::hardlinks::{FreedAccumulator, SharedInode};
+
 #[derive(Clone, Debug)]
 pub struct DeletionTarget {
     pub index: usize,
@@ -22,48 +24,17 @@ pub struct DeletionTarget {
     /// Hardlinked inodes shared with outside this target, keyed by
     /// (device, inode); they count as freed only when every link is inside
     /// the successfully deleted set.
-    pub shared_inodes: HashMap<(u64, u64), crate::scan::SharedInode>,
+    pub shared_inodes: HashMap<(u64, u64), SharedInode>,
     pub requires_confirm: bool,
-}
-
-/// Incremental freed-bytes accounting over a growing set of targets.
-///
-/// Own sizes count immediately; a shared inode counts exactly when the
-/// links inside the set reach its total link count, and only once.
-#[derive(Default)]
-struct FreedAccumulator {
-    freed: u64,
-    /// (bytes, nlink, links inside the set, already counted) per inode.
-    shared: HashMap<(u64, u64), (u64, u64, u64, bool)>,
-}
-
-impl FreedAccumulator {
-    /// Add one target; returns the additional bytes this addition frees.
-    fn add(&mut self, target: &DeletionTarget) -> u64 {
-        let mut delta = target.size;
-        for (key, inode) in &target.shared_inodes {
-            let entry = self
-                .shared
-                .entry(*key)
-                .or_insert((inode.bytes, inode.nlink, 0, false));
-            entry.2 += inode.links_here;
-            if !entry.3 && entry.2 >= entry.1 {
-                entry.3 = true;
-                delta += entry.0;
-            }
-        }
-        self.freed += delta;
-        delta
-    }
 }
 
 /// Bytes released by deleting every target in `targets` together.
 pub fn freed_for_targets(targets: &[DeletionTarget]) -> u64 {
     let mut acc = FreedAccumulator::default();
     for target in targets {
-        acc.add(target);
+        acc.add(target.size, &target.shared_inodes);
     }
-    acc.freed
+    acc.freed()
 }
 
 #[derive(Default)]
@@ -143,12 +114,12 @@ where
                 // Freed accumulates over the succeeded set so a shared
                 // inode counts exactly when its last link holder is deleted,
                 // and never for a target whose deletion failed.
-                let delta = freed_acc.add(target);
+                let delta = freed_acc.add(target.size, &target.shared_inodes);
                 if let Some(progress) = progress {
                     progress.done.fetch_add(1, Ordering::Relaxed);
                     progress.freed.fetch_add(delta, Ordering::Relaxed);
                 }
-                outcome.freed = freed_acc.freed;
+                outcome.freed = freed_acc.freed();
             }
             Err(e) => {
                 outcome
@@ -313,7 +284,7 @@ mod tests {
         let mut shared_inodes = HashMap::new();
         shared_inodes.insert(
             (7, 42),
-            crate::scan::SharedInode {
+            SharedInode {
                 bytes: 1000,
                 nlink,
                 links_here,

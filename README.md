@@ -130,7 +130,8 @@ The check runs `git ls-files` only for candidate artifact directories inside a g
 
 `space` deletes without a dialog. `d` / `Delete` (or `--yes` to skip confirmations for those) opens
 a confirmation dialog: press `y` to delete, `n` or `Esc` to cancel. Artifacts that are git-tracked,
-or not ignored by git inside a git repository, always require confirmation.
+or not ignored by git inside a git repository, always require confirmation. Marks hidden by an
+active filter are not deletion targets; the header reports how many marked artifacts are hidden.
 
 ## Supported artifacts
 
@@ -192,7 +193,8 @@ therefore splits each artifact's size in two:
   counted in a single artifact's freed size; they count toward a set total only when every link
   holder is deleted together. `--json` exposes them as `shared_bytes` alongside the existing
   `size` field, which now means freed bytes (`size + shared_bytes` is the deduplicated logical
-  size).
+  size). Non-interactive `--delete` and `--dry-run` lines show them as `(+X shared)` after the
+  freed size.
 
 When several artifacts hold links to the same file, the marked total counts those bytes as freed
 only once every link holder is marked, and deleting one holder updates the others' figures without

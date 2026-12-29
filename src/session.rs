@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::deletion::{DeletionOutcome, DeletionTarget};
-use crate::scan::{combined_freed, Found};
+use crate::hardlinks::combined_freed;
+use crate::scan::Found;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
@@ -160,6 +161,12 @@ impl Session {
     /// excluded so the header count and size describe the same set.
     pub fn visible_marked_count(&self) -> usize {
         self.view.iter().filter(|&&i| self.items[i].marked).count()
+    }
+
+    /// Marked artifacts hidden by the active filter (not deletion targets).
+    pub fn hidden_marked_count(&self) -> usize {
+        self.marked_count()
+            .saturating_sub(self.visible_marked_count())
     }
 
     pub fn freed(&self) -> u64 {
@@ -544,6 +551,18 @@ mod tests {
     }
 
     #[test]
+    fn hidden_marked_count_tracks_marks_removed_from_view() {
+        let mut s = session();
+        s.toggle_mark_current(); // mark b/target
+        assert_eq!(s.visible_marked_count(), 1);
+        assert_eq!(s.hidden_marked_count(), 0);
+        s.set_filter("node_modules".into());
+        assert_eq!(s.marked_count(), 1);
+        assert_eq!(s.visible_marked_count(), 0);
+        assert_eq!(s.hidden_marked_count(), 1);
+    }
+
+    #[test]
     fn sort_owns_parse_direction_and_ordering() {
         assert_eq!(Sort::parse("size"), Some(Sort::Size));
         assert_eq!(Sort::parse("DATE"), Some(Sort::Modified));
@@ -576,7 +595,7 @@ mod tests {
         f.shared_bytes = 1000;
         f.shared_inodes.insert(
             (7, 42),
-            crate::scan::SharedInode {
+            crate::hardlinks::SharedInode {
                 bytes: 1000,
                 nlink,
                 links_here: 1,

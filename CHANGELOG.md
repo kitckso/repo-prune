@@ -10,6 +10,8 @@
   numbers for such artifacts; `size + shared_bytes` is the deduplicated logical size. Marked
   totals and post-deletion figures account for links held by other artifacts without a rescan.
   Windows keeps the previous behaviour (`shared_bytes` is always 0 there).
+- The TUI header reports marks hidden by the active filter, and non-interactive `--delete` /
+  `--dry-run` lines show `(+X shared)` beside each artifact's freed size.
 
 ## 0.1.0
 
