@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -173,15 +174,98 @@ impl ScanRun {
     }
 }
 
+/// One hardlinked file whose other links may live outside the artifact,
+/// e.g. in a pnpm/bun global store. Deleting the artifact only releases
+/// these bytes once every link is gone.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedInode {
+    pub bytes: u64,
+    /// Total hardlinks to this file on disk at scan time.
+    pub nlink: u64,
+    /// Links inside this artifact.
+    pub links_here: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Found {
     pub path: PathBuf,
     pub kind: ArtifactKind,
+    /// Bytes deleting this artifact alone actually releases. Files hardlinked
+    /// from outside the artifact are excluded; see `shared_bytes`.
     pub size: u64,
+    /// Bytes that survive deleting this artifact because a hardlink outside
+    /// it (typically a package-manager store) still points at them.
+    pub shared_bytes: u64,
+    /// Per-inode detail behind `shared_bytes`, kept so totals over several
+    /// artifacts and post-deletion updates stay accurate without a rescan.
+    pub shared_inodes: HashMap<(u64, u64), SharedInode>,
     pub modified: Option<SystemTime>,
     /// Git-tracked artifacts, or artifacts not ignored by git, always require
     /// explicit confirmation before deletion.
     pub requires_confirm: bool,
+}
+
+impl Found {
+    /// Record that `deleted` was removed from disk: its links no longer hold
+    /// shared bytes back, so some of this artifact's shared bytes may now be
+    /// freed by deleting this artifact alone. Call only after a confirmed
+    /// successful deletion.
+    pub fn forget_deleted_links(&mut self, deleted: &Found) {
+        for (key, gone) in &deleted.shared_inodes {
+            let promote = match self.shared_inodes.get_mut(key) {
+                Some(entry) => {
+                    entry.nlink = entry.nlink.saturating_sub(gone.links_here);
+                    entry.links_here >= entry.nlink
+                }
+                None => false,
+            };
+            if promote {
+                if let Some(entry) = self.shared_inodes.remove(key) {
+                    self.size += entry.bytes;
+                    self.shared_bytes = self.shared_bytes.saturating_sub(entry.bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Bytes released by deleting every artifact in `items` together: each
+/// artifact's own freed bytes, plus shared inodes whose links all live
+/// inside the set.
+pub fn combined_freed<'a>(items: impl Iterator<Item = &'a Found>) -> u64 {
+    let items: Vec<&Found> = items.collect();
+    let own: u64 = items.iter().map(|f| f.size).sum();
+    own + shared_totals(&items)
+        .into_values()
+        .filter(|(bytes, nlink, links)| {
+            let _ = bytes;
+            links >= nlink
+        })
+        .map(|(bytes, _, _)| bytes)
+        .sum::<u64>()
+}
+
+/// Bytes that stay on disk even after deleting every artifact in `items`,
+/// because a link outside the set (e.g. a package-manager store) remains.
+pub fn combined_shared<'a>(items: impl Iterator<Item = &'a Found>) -> u64 {
+    let items: Vec<&Found> = items.collect();
+    shared_totals(&items)
+        .into_values()
+        .filter(|(_, nlink, links)| links < nlink)
+        .map(|(bytes, _, _)| bytes)
+        .sum()
+}
+
+/// (bytes, nlink, links inside the set) per shared inode across `items`.
+fn shared_totals(items: &[&Found]) -> HashMap<(u64, u64), (u64, u64, u64)> {
+    let mut totals: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
+    for found in items {
+        for (key, inode) in &found.shared_inodes {
+            let entry = totals.entry(*key).or_insert((inode.bytes, inode.nlink, 0));
+            entry.2 += inode.links_here;
+        }
+    }
+    totals
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,14 +399,16 @@ pub fn scan_with_progress(root: &Path, opts: &ScanOptions, progress: &ScanProgre
                 return Vec::new();
             }
             progress.set_current(root);
-            let size = dir_size_with(root, Some(progress));
+            let breakdown = dir_size_with(root, Some(progress));
             let modified = fs::metadata(root).and_then(|m| m.modified()).ok();
             progress.artifacts.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(size, Ordering::Relaxed);
+            progress.bytes.fetch_add(breakdown.freed, Ordering::Relaxed);
             return vec![Found {
                 path: root.to_path_buf(),
                 kind,
-                size,
+                size: breakdown.freed,
+                shared_bytes: breakdown.shared_bytes(),
+                shared_inodes: breakdown.shared,
                 modified,
                 requires_confirm: flags.requires_confirm,
             }];
@@ -376,14 +462,16 @@ fn scan_dir(dir: &Path, opts: &ScanOptions, progress: &ScanProgress, depth: usiz
                         return Vec::new();
                     }
                     progress.set_current(&path);
-                    let size = dir_size_with(&path, Some(progress));
+                    let breakdown = dir_size_with(&path, Some(progress));
                     let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
                     progress.artifacts.fetch_add(1, Ordering::Relaxed);
-                    progress.bytes.fetch_add(size, Ordering::Relaxed);
+                    progress.bytes.fetch_add(breakdown.freed, Ordering::Relaxed);
                     vec![Found {
                         path,
                         kind,
-                        size,
+                        size: breakdown.freed,
+                        shared_bytes: breakdown.shared_bytes(),
+                        shared_inodes: breakdown.shared,
                         modified,
                         requires_confirm: flags.requires_confirm,
                     }]
@@ -399,16 +487,81 @@ fn scan_dir(dir: &Path, opts: &ScanOptions, progress: &ScanProgress, depth: usiz
         .collect()
 }
 
-/// Total size of regular files under `dir`, without following symlinks.
-/// Directory traversal is parallelised with rayon.
-fn dir_size_with(dir: &Path, progress: Option<&ScanProgress>) -> u64 {
+/// Size of an artifact split by what deleting it would actually release.
+#[derive(Default)]
+struct SizeBreakdown {
+    freed: u64,
+    /// Hardlinked files not yet known to be fully inside the artifact,
+    /// keyed by (device, inode).
+    shared: HashMap<(u64, u64), SharedInode>,
+}
+
+impl SizeBreakdown {
+    fn shared_bytes(&self) -> u64 {
+        self.shared.values().map(|i| i.bytes).sum()
+    }
+
+    fn merge(mut self, other: SizeBreakdown) -> SizeBreakdown {
+        self.freed += other.freed;
+        for (key, inode) in other.shared {
+            let entry = self.shared.entry(key).or_insert(SharedInode {
+                bytes: inode.bytes,
+                nlink: inode.nlink,
+                links_here: 0,
+            });
+            entry.links_here += inode.links_here;
+        }
+        self
+    }
+
+    /// Once the whole artifact has been walked, inodes whose links all live
+    /// inside it are freed by deleting it; the rest stay shared.
+    fn finish(mut self) -> SizeBreakdown {
+        let fully_inside: Vec<(u64, u64)> = self
+            .shared
+            .iter()
+            .filter(|(_, inode)| inode.links_here >= inode.nlink)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in fully_inside {
+            if let Some(inode) = self.shared.remove(&key) {
+                self.freed += inode.bytes;
+            }
+        }
+        self
+    }
+}
+
+/// (device, inode, link count) for a file with more than one hardlink.
+/// Platforms without a cheap link count return `None`, and the file counts
+/// as freed, matching the pre-hardlink-aware behaviour.
+#[cfg(unix)]
+fn shared_identity(metadata: &fs::Metadata) -> Option<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.nlink() > 1).then(|| (metadata.dev(), metadata.ino(), metadata.nlink()))
+}
+
+#[cfg(not(unix))]
+fn shared_identity(_metadata: &fs::Metadata) -> Option<(u64, u64, u64)> {
+    None
+}
+
+/// Size of regular files under `dir`, without following symlinks, split
+/// into bytes deleting `dir` releases and bytes hardlinked from outside it
+/// (e.g. a pnpm/bun store). Traversal is parallelised with rayon; each
+/// subtree returns its own breakdown and the caller merges them.
+fn dir_size_with(dir: &Path, progress: Option<&ScanProgress>) -> SizeBreakdown {
+    dir_size_walk(dir, progress).finish()
+}
+
+fn dir_size_walk(dir: &Path, progress: Option<&ScanProgress>) -> SizeBreakdown {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) => {
             if let Some(p) = progress {
                 p.record_warning(format!("cannot read {}: {e}", dir.display()));
             }
-            return 0;
+            return SizeBreakdown::default();
         }
     };
     let entries: Vec<(PathBuf, bool, bool)> = read
@@ -427,23 +580,34 @@ fn dir_size_with(dir: &Path, progress: Option<&ScanProgress>) -> u64 {
     entries
         .into_par_iter()
         .map(|(path, is_dir, is_file)| {
+            let mut out = SizeBreakdown::default();
             if is_dir {
-                dir_size_with(&path, progress)
+                out = out.merge(dir_size_walk(&path, progress));
             } else if is_file {
                 match fs::metadata(&path) {
-                    Ok(m) => m.len(),
+                    Ok(m) => match shared_identity(&m) {
+                        Some((dev, ino, nlink)) => {
+                            out.shared.insert(
+                                (dev, ino),
+                                SharedInode {
+                                    bytes: m.len(),
+                                    nlink,
+                                    links_here: 1,
+                                },
+                            );
+                        }
+                        None => out.freed += m.len(),
+                    },
                     Err(e) => {
                         if let Some(p) = progress {
                             p.record_warning(format!("cannot stat {}: {e}", path.display()));
                         }
-                        0
                     }
                 }
-            } else {
-                0
             }
+            out
         })
-        .sum()
+        .reduce(SizeBreakdown::default, SizeBreakdown::merge)
 }
 
 #[cfg(test)]
@@ -626,6 +790,91 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_outside_artifact_is_not_counted_as_freed() {
+        // pnpm/bun style: the store keeps a link, so deleting the artifact
+        // frees nothing for that file.
+        let root = temp_fixture("hardlink-outside");
+        let nm = root.join("a/node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        let store_file = root.join("store-pkg.bin");
+        fs::write(&store_file, vec![0u8; 1000]).unwrap();
+        fs::hard_link(&store_file, nm.join("pkg.bin")).unwrap();
+        fs::write(nm.join("own.bin"), vec![0u8; 50]).unwrap();
+
+        let found = scan_with_progress(&root, &ScanOptions::default(), &ScanProgress::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, 50, "only the unshared file is freed");
+        assert_eq!(found[0].shared_bytes, 1000);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_links_inside_same_artifact_count_freed_once() {
+        let root = temp_fixture("hardlink-inside");
+        let nm = root.join("a/node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(nm.join("pkg.bin"), vec![0u8; 1000]).unwrap();
+        fs::hard_link(nm.join("pkg.bin"), nm.join("pkg-copy.bin")).unwrap();
+
+        let found = scan_with_progress(&root, &ScanOptions::default(), &ScanProgress::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].size, 1000, "counted once, not per link");
+        assert_eq!(found[0].shared_bytes, 0);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marking_both_link_holders_counts_freed_but_one_does_not() {
+        // One link in A, one in B, none elsewhere: deleting both frees the
+        // bytes, deleting either alone frees nothing.
+        let root = temp_fixture("hardlink-pair");
+        let a = root.join("a/node_modules");
+        let b = root.join("b/node_modules");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("pkg.bin"), vec![0u8; 1000]).unwrap();
+        fs::hard_link(a.join("pkg.bin"), b.join("pkg.bin")).unwrap();
+
+        let found = scan_with_progress(&root, &ScanOptions::default(), &ScanProgress::default());
+        assert_eq!(found.len(), 2);
+        for f in &found {
+            assert_eq!(f.size, 0);
+            assert_eq!(f.shared_bytes, 1000);
+        }
+        assert_eq!(combined_freed(found.iter()), 1000);
+        assert_eq!(combined_freed(found.iter().take(1)), 0);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_link_keeps_bytes_shared_even_deleting_every_artifact() {
+        // Store + A + B = 3 links: deleting both artifacts still frees 0.
+        let root = temp_fixture("hardlink-store");
+        let a = root.join("a/node_modules");
+        let b = root.join("b/node_modules");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let store_file = root.join("store-pkg.bin");
+        fs::write(&store_file, vec![0u8; 1000]).unwrap();
+        fs::hard_link(&store_file, a.join("pkg.bin")).unwrap();
+        fs::hard_link(&store_file, b.join("pkg.bin")).unwrap();
+
+        let found = scan_with_progress(&root, &ScanOptions::default(), &ScanProgress::default());
+        assert_eq!(found.len(), 2);
+        assert_eq!(combined_freed(found.iter()), 0);
+        assert_eq!(combined_shared(found.iter()), 1000);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

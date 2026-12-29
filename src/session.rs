@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::deletion::{DeletionOutcome, DeletionTarget};
-use crate::scan::Found;
+use crate::scan::{combined_freed, Found};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
@@ -135,12 +135,31 @@ impl Session {
         self.items.get(index)
     }
 
+    /// Bytes released by deleting every artifact in the session together.
     pub fn total_size(&self) -> u64 {
-        self.items.iter().map(|e| e.found.size).sum()
+        combined_freed(self.items.iter().map(|e| &e.found))
+    }
+
+    /// Bytes released by deleting the visible marked artifacts together.
+    /// Shared inodes count only when every link is inside the marked set.
+    pub fn marked_size(&self) -> u64 {
+        combined_freed(
+            self.view
+                .iter()
+                .filter(|&&i| self.items[i].marked)
+                .map(|&i| &self.items[i].found),
+        )
     }
 
     pub fn marked_count(&self) -> usize {
         self.items.iter().filter(|e| e.marked).count()
+    }
+
+    /// Marked artifacts in the current view — the ones deletion would
+    /// process and `marked_size` prices. Marks hidden by the filter are
+    /// excluded so the header count and size describe the same set.
+    pub fn visible_marked_count(&self) -> usize {
+        self.view.iter().filter(|&&i| self.items[i].marked).count()
     }
 
     pub fn freed(&self) -> u64 {
@@ -311,6 +330,7 @@ impl Session {
                     index: i,
                     path: entry.found.path.clone(),
                     size: entry.found.size,
+                    shared_inodes: entry.found.shared_inodes.clone(),
                     requires_confirm: entry.found.requires_confirm,
                 }
             })
@@ -324,6 +344,7 @@ impl Session {
                     index: i,
                     path: entry.found.path.clone(),
                     size: entry.found.size,
+                    shared_inodes: entry.found.shared_inodes.clone(),
                     requires_confirm: entry.found.requires_confirm,
                 })
             })
@@ -339,9 +360,20 @@ impl Session {
 
         if !removed_set.is_empty() {
             let mut keep = Vec::with_capacity(self.items.len() - removed_set.len());
+            let mut deleted = Vec::new();
             for (i, entry) in self.items.drain(..).enumerate() {
                 if removed_set.binary_search(&i).is_err() {
                     keep.push(entry);
+                } else {
+                    deleted.push(entry.found);
+                }
+            }
+            // Only confirmed deletions reach here, so the hardlink ledger can
+            // be updated in memory: remaining artifacts may now free bytes
+            // that were shared with a deleted one, no rescan needed.
+            for entry in &mut keep {
+                for gone in &deleted {
+                    entry.found.forget_deleted_links(gone);
                 }
             }
             self.items = keep;
@@ -376,6 +408,8 @@ mod tests {
                 RUST_TARGET
             },
             size,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: Some(UNIX_EPOCH + Duration::from_secs(days * 86_400)),
             requires_confirm: false,
         }
@@ -535,6 +569,80 @@ mod tests {
         let mut list = vec![a, b];
         Sort::Size.sort_found(&mut list, true);
         assert_eq!(list[0].size, 300);
+    }
+
+    fn found_shared(path: &str, nlink: u64) -> Found {
+        let mut f = found(path, 0, 10);
+        f.shared_bytes = 1000;
+        f.shared_inodes.insert(
+            (7, 42),
+            crate::scan::SharedInode {
+                bytes: 1000,
+                nlink,
+                links_here: 1,
+            },
+        );
+        f
+    }
+
+    #[test]
+    fn marked_total_counts_inode_only_when_all_links_marked() {
+        let mut s = Session::new(
+            PathBuf::from("/root"),
+            vec![
+                found_shared("/root/a/node_modules", 2),
+                found_shared("/root/b/node_modules", 2),
+            ],
+        );
+        s.toggle_mark_current();
+        assert_eq!(s.marked_size(), 0, "one of two links marked frees nothing");
+        s.toggle_mark_all_visible();
+        assert_eq!(s.marked_size(), 1000, "both links marked frees the bytes");
+    }
+
+    #[test]
+    fn deleting_one_link_holder_promotes_the_other_without_rescan() {
+        let mut s = Session::new(
+            PathBuf::from("/root"),
+            vec![
+                found_shared("/root/a/node_modules", 2),
+                found_shared("/root/b/node_modules", 2),
+            ],
+        );
+        // Delete A (index 0); the ledger update must make B's bytes freed.
+        let summary = s.apply_deletion(DeletionOutcome {
+            removed_indices: vec![0],
+            freed: 0,
+            failures: vec![],
+        });
+        assert_eq!(summary.removed, 1);
+        assert_eq!(s.len(), 1);
+        let b = &s.entry(0).unwrap().found;
+        assert_eq!(b.path, PathBuf::from("/root/b/node_modules"));
+        assert_eq!(b.size, 1000);
+        assert_eq!(b.shared_bytes, 0);
+    }
+
+    #[test]
+    fn failed_deletion_does_not_update_the_ledger() {
+        let mut s = Session::new(
+            PathBuf::from("/root"),
+            vec![
+                found_shared("/root/a/node_modules", 2),
+                found_shared("/root/b/node_modules", 2),
+            ],
+        );
+        // Nothing removed (deletion failed): B must stay shared.
+        s.apply_deletion(DeletionOutcome {
+            removed_indices: vec![],
+            freed: 0,
+            failures: vec!["/root/a/node_modules: denied".into()],
+        });
+        assert_eq!(s.len(), 2);
+        for i in 0..2 {
+            assert_eq!(s.entry(i).unwrap().found.size, 0);
+            assert_eq!(s.entry(i).unwrap().found.shared_bytes, 1000);
+        }
     }
 
     #[test]

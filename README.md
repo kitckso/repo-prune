@@ -175,8 +175,33 @@ Run `repo-prune --list-types` for the full list, or see the [artifact list](docs
 - Scanning walks directories in parallel with rayon and builds a scan in a background thread so the
   TUI shows live progress and elapsed time. Artifact directories are detected before descending, so
   nested artifacts are counted once as the outer directory.
-- Sizes are computed by summing regular files without following symlinks.
+- Sizes are computed by summing regular files without following symlinks, split into freed and
+  shared bytes as described below.
 - Deletion uses `remove_dir_all`; the freed size is calculated before removal.
+
+### How sizes are calculated
+
+The size shown for an artifact is what deleting it actually releases. Package managers such as
+pnpm and bun do not copy packages into `node_modules`; they hardlink them from a global store, so
+deleting `node_modules` frees nothing for those files until the store itself is pruned. repo-prune
+therefore splits each artifact's size in two:
+
+- **Freed** — bytes released by deleting the artifact. This is the headline size, used for
+  sorting, totals, and the freed figure after deletion.
+- **Shared** — bytes hardlinked from outside the artifact, shown as `+X shared`. They are not
+  counted in a single artifact's freed size; they count toward a set total only when every link
+  holder is deleted together. `--json` exposes them as `shared_bytes` alongside the existing
+  `size` field, which now means freed bytes (`size + shared_bytes` is the deduplicated logical
+  size).
+
+When several artifacts hold links to the same file, the marked total counts those bytes as freed
+only once every link holder is marked, and deleting one holder updates the others' figures without
+a rescan. That update is best-effort: it relies on link counts from scan time, so links added or
+removed by other processes between scan and delete can make the figures conservative or stale
+until the next rescan. The approach is inspired by
+[dev-prune](https://github.com/Life-Experimentalist/dev-prune), which separates store-shared bytes
+the same way. Hardlink detection uses Unix link counts; on Windows every file counts as freed, as
+before.
 
 ## Development
 

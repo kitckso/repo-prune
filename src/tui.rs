@@ -47,6 +47,18 @@ fn map_key(key: KeyEvent) -> Option<Key> {
     }
 }
 
+fn size_text(found: &crate::scan::Found) -> String {
+    if found.shared_bytes > 0 {
+        format!(
+            "{} +{} shared",
+            human_size(found.size),
+            human_size(found.shared_bytes)
+        )
+    } else {
+        human_size(found.size)
+    }
+}
+
 impl Tui {
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
@@ -75,7 +87,7 @@ impl Tui {
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
         let session = self.controller.session();
         let total = session.total_size();
-        let marked = session.marked_count();
+        let marked = session.visible_marked_count();
         let title = Line::from(vec![
             Span::styled(
                 " repo-prune ",
@@ -92,7 +104,14 @@ impl Tui {
             Span::raw(format!(" {} artifact(s)", session.len())),
             Span::raw("  ·  "),
             Span::styled(human_size(total), Style::default().fg(Color::Yellow)),
-            Span::raw(format!(" total  ·  {marked} marked")),
+            Span::raw(if marked > 0 {
+                format!(
+                    " total  ·  {marked} marked ({})",
+                    human_size(session.marked_size())
+                )
+            } else {
+                format!(" total  ·  {marked} marked")
+            }),
             Span::raw("  ·  "),
             Span::styled(
                 format!("freed {}", human_size(session.freed())),
@@ -245,6 +264,13 @@ impl Tui {
 
         let session = self.controller.session();
         let root = session.root();
+        let size_width = visible
+            .iter()
+            .filter_map(|&idx| session.entry(idx))
+            .map(|item| size_text(&item.found).len())
+            .max()
+            .unwrap_or(10)
+            .max(10) as u16;
         let rows: Vec<Row> = visible
             .iter()
             .filter_map(|&idx| session.entry(idx))
@@ -260,7 +286,7 @@ impl Tui {
                 Row::new(vec![
                     Cell::from(mark),
                     Cell::from(item.found.kind.label).style(kind_style),
-                    Cell::from(human_size(item.found.size)).style(size_style),
+                    Cell::from(size_text(&item.found)).style(size_style),
                     Cell::from(format_date(item.found.modified))
                         .style(Style::default().fg(Color::Gray)),
                     Cell::from(path),
@@ -271,7 +297,7 @@ impl Tui {
         let widths = [
             Constraint::Length(1),
             Constraint::Length(16),
-            Constraint::Length(10),
+            Constraint::Length(size_width),
             Constraint::Length(10),
             Constraint::Min(10),
         ];
@@ -566,6 +592,8 @@ mod tests {
             path: PathBuf::from(path),
             kind: NODE_MODULES,
             size: 10,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: None,
             requires_confirm: false,
         }
@@ -640,5 +668,52 @@ mod tests {
         assert!(text.contains("[y]"), "action line missing:\n{text}");
         assert!(text.contains("[n]/[Esc]"), "cancel hint missing:\n{text}");
         assert!(text.contains("Confirm deletion"));
+    }
+
+    #[test]
+    fn shared_row_and_marked_total_render_in_full() {
+        let shared = |path: &str| {
+            let mut f = found(path);
+            f.size = 1023 * 1024;
+            f.shared_bytes = 1023 * 1024;
+            f.shared_inodes.insert(
+                (7, 42),
+                crate::scan::SharedInode {
+                    bytes: 1023 * 1024,
+                    nlink: 2,
+                    links_here: 1,
+                },
+            );
+            f
+        };
+        let mut controller = Controller::with_found(
+            PathBuf::from("/root"),
+            vec![
+                shared("/root/a/node_modules"),
+                shared("/root/b/node_modules"),
+            ],
+            crate::scan::ScanOptions::default(),
+            false,
+            false,
+        );
+        controller.handle_key(Key::Char('m'));
+        controller.handle_key(Key::Down);
+        controller.handle_key(Key::Char('m'));
+        let mut tui = Tui {
+            controller,
+            table_state: TableState::default(),
+        };
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| tui.draw(f)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("1023 KB +1023 KB shared"),
+            "shared size truncated:\n{text}"
+        );
+        assert!(
+            text.contains("2 marked (3.0 MB)"),
+            "header marked total missing:\n{text}"
+        );
     }
 }

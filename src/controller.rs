@@ -314,7 +314,7 @@ impl Controller {
         if targets.is_empty() {
             return;
         }
-        let total: u64 = targets.iter().map(|t| t.size).sum();
+        let total = crate::deletion::freed_for_targets(&targets);
         let protected = targets.iter().any(|t| t.requires_confirm);
         let confirmed = !immediate && !self.yes;
         if protected || confirmed {
@@ -330,7 +330,7 @@ impl Controller {
 
     fn execute_delete(&mut self, targets: Vec<DeletionTarget>) {
         if self.dry_run {
-            let total: u64 = targets.iter().map(|t| t.size).sum();
+            let total = crate::deletion::freed_for_targets(&targets);
             self.status = format!(
                 "Dry run: would free {} from {} director{}",
                 human_size(total),
@@ -407,6 +407,8 @@ mod tests {
             path: path.to_path_buf(),
             kind: NODE_MODULES,
             size,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: None,
             requires_confirm: false,
         }
@@ -695,5 +697,61 @@ mod tests {
         assert!(c.is_scanning());
         assert!(!c.handle_key(Key::Char('m')));
         assert!(c.handle_key(Key::Char('q')));
+    }
+
+    #[test]
+    fn confirm_and_dry_run_totals_are_hardlink_aware() {
+        let shared = |path: &str| {
+            let mut f = found(Path::new(path), 0);
+            f.shared_bytes = 1000;
+            f.shared_inodes.insert(
+                (7, 42),
+                crate::scan::SharedInode {
+                    bytes: 1000,
+                    nlink: 2,
+                    links_here: 1,
+                },
+            );
+            f
+        };
+        let items = || {
+            vec![
+                shared("/root/a/node_modules"),
+                shared("/root/b/node_modules"),
+            ]
+        };
+        // Dry run with both holders marked frees the shared bytes once.
+        let mut c = Controller::with_found(
+            PathBuf::from("/root"),
+            items(),
+            ScanOptions::default(),
+            true,
+            false,
+        );
+        c.handle_key(Key::Char('m'));
+        c.handle_key(Key::Down);
+        c.handle_key(Key::Char('m'));
+        c.handle_key(Key::Space);
+        assert!(c.status().contains("would free 1000 B"), "{}", c.status());
+        assert!(c.status().contains("2 directories"), "{}", c.status());
+        // Confirm dialog total matches.
+        let mut c = Controller::with_found(
+            PathBuf::from("/root"),
+            items(),
+            ScanOptions::default(),
+            false,
+            false,
+        );
+        c.handle_key(Key::Char('m'));
+        c.handle_key(Key::Down);
+        c.handle_key(Key::Char('m'));
+        c.handle_key(Key::Delete);
+        match c.mode() {
+            Mode::Confirm { targets, total } => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(*total, 1000);
+            }
+            _ => panic!("expected confirm mode"),
+        }
     }
 }
