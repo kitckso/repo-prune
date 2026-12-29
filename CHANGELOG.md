@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 - **Breaking:** sizes are now hardlink-aware. The existing `size` / `size_human` values (TUI,
   `--list`, and `--json`) changed meaning: they used to be the artifact's total size and are now
