@@ -189,7 +189,7 @@ fn run_delete(found: &[Found], dry_run: bool, force: bool) -> Result<()> {
         );
     }
     if dry_run {
-        let total: u64 = found.iter().map(|f| f.size).sum();
+        let total = crate::scan::combined_freed(found.iter());
         for f in found {
             println!(
                 "would delete {:<10} {}",
@@ -213,6 +213,7 @@ fn run_delete(found: &[Found], dry_run: bool, force: bool) -> Result<()> {
             index,
             path: f.path.clone(),
             size: f.size,
+            shared_inodes: f.shared_inodes.clone(),
             requires_confirm: f.requires_confirm,
         })
         .collect();
@@ -327,6 +328,8 @@ mod tests {
             path: PathBuf::from("/nonexistent/node_modules"),
             kind: crate::artifacts::NODE_MODULES,
             size: 1,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: None,
             requires_confirm: true,
         };

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::artifacts::all_kinds;
-use crate::scan::Found;
+use crate::scan::{combined_freed, combined_shared, Found};
 use crate::util::{format_date, human_duration, human_size, json_escape, unix_seconds};
 
 pub fn render_types() -> String {
@@ -75,24 +75,35 @@ fn render_text(root: &Path, found: &[Found]) -> String {
         "{:<10} {:<kind_width$} {:<10} PATH\n",
         "SIZE", "TYPE", "MODIFIED"
     );
-    let mut total = 0u64;
     for f in found {
-        total += f.size;
+        let shared = if f.shared_bytes > 0 {
+            format!(" (+{} shared)", human_size(f.shared_bytes))
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{:<10} {:<kind_width$} {:<10} {}\n",
+            "{:<10} {:<kind_width$} {:<10} {}{}\n",
             human_size(f.size),
             f.kind.label,
             format_date(f.modified),
-            f.path.display()
+            f.path.display(),
+            shared
         ));
     }
     out.push('\n');
     out.push_str(&format!(
         "Total: {} in {} artifact{}",
-        human_size(total),
+        human_size(combined_freed(found.iter())),
         found.len(),
         if found.len() == 1 { "" } else { "s" }
     ));
+    let shared = combined_shared(found.iter());
+    if shared > 0 {
+        out.push_str(&format!(
+            " · {} hardlinked elsewhere (e.g. a package-manager store), not counted",
+            human_size(shared)
+        ));
+    }
     out
 }
 
@@ -101,11 +112,12 @@ fn render_json(found: &[Found]) -> String {
         .iter()
         .map(|f| {
             format!(
-                "{{\"path\":\"{}\",\"type\":\"{}\",\"category\":\"{}\",\"size\":{},\"size_human\":\"{}\",\"modified\":{},\"modified_date\":\"{}\"}}",
+                "{{\"path\":\"{}\",\"type\":\"{}\",\"category\":\"{}\",\"size\":{},\"shared_bytes\":{},\"size_human\":\"{}\",\"modified\":{},\"modified_date\":\"{}\"}}",
                 json_escape(&f.path.to_string_lossy()),
                 f.kind.id,
                 f.kind.category,
                 f.size,
+                f.shared_bytes,
                 human_size(f.size),
                 f.modified
                     .map(unix_seconds)
@@ -130,6 +142,8 @@ mod tests {
             path: PathBuf::from(path),
             kind: NODE_MODULES,
             size,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: Some(UNIX_EPOCH + Duration::from_secs(86_400)),
             requires_confirm: false,
         }
@@ -198,6 +212,8 @@ mod tests {
             path: PathBuf::from("/root/a"),
             kind: NODE_MODULES,
             size: 1,
+            shared_bytes: 0,
+            shared_inodes: Default::default(),
             modified: Some(UNIX_EPOCH - Duration::from_secs(86_400)),
             requires_confirm: false,
         }];
@@ -233,5 +249,38 @@ mod tests {
         assert!(text.contains("node-modules"));
         assert!(text.contains("rust-target"));
         assert_eq!(text.lines().count(), all_kinds().len() + 1);
+    }
+
+    #[test]
+    fn text_and_json_report_nonzero_shared_bytes() {
+        let mut f = sample_found("/root/a/node_modules", 50);
+        f.shared_bytes = 1000;
+        f.shared_inodes.insert(
+            (7, 42),
+            crate::scan::SharedInode {
+                bytes: 1000,
+                nlink: 3,
+                links_here: 1,
+            },
+        );
+        let found = vec![f];
+        let result = ListResult {
+            root: Path::new("/root"),
+            found: &found,
+            elapsed: Duration::from_millis(500),
+            dirs: 1,
+            warnings: 0,
+            tracked_skipped: 0,
+        };
+        let text = result.render(false);
+        assert!(text.contains("(+1000 B shared)"), "text:\n{text}");
+        assert!(text.contains("Total: 50 B in 1 artifact"), "text:\n{text}");
+        assert!(
+            text.contains("1000 B hardlinked elsewhere"),
+            "text:\n{text}"
+        );
+        let json = result.render(true);
+        assert!(json.contains("\"size\":50"), "json: {json}");
+        assert!(json.contains("\"shared_bytes\":1000"), "json: {json}");
     }
 }

@@ -3,6 +3,7 @@
 //! Sizes come from the scan result, so deleting never re-walks the tree.
 //! The filesystem call is injected for tests; production uses `remove_dir_all`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,53 @@ use std::time::{Duration, Instant};
 pub struct DeletionTarget {
     pub index: usize,
     pub path: PathBuf,
+    /// Bytes deleting this target alone releases.
     pub size: u64,
+    /// Hardlinked inodes shared with outside this target, keyed by
+    /// (device, inode); they count as freed only when every link is inside
+    /// the successfully deleted set.
+    pub shared_inodes: HashMap<(u64, u64), crate::scan::SharedInode>,
     pub requires_confirm: bool,
+}
+
+/// Incremental freed-bytes accounting over a growing set of targets.
+///
+/// Own sizes count immediately; a shared inode counts exactly when the
+/// links inside the set reach its total link count, and only once.
+#[derive(Default)]
+struct FreedAccumulator {
+    freed: u64,
+    /// (bytes, nlink, links inside the set, already counted) per inode.
+    shared: HashMap<(u64, u64), (u64, u64, u64, bool)>,
+}
+
+impl FreedAccumulator {
+    /// Add one target; returns the additional bytes this addition frees.
+    fn add(&mut self, target: &DeletionTarget) -> u64 {
+        let mut delta = target.size;
+        for (key, inode) in &target.shared_inodes {
+            let entry = self
+                .shared
+                .entry(*key)
+                .or_insert((inode.bytes, inode.nlink, 0, false));
+            entry.2 += inode.links_here;
+            if !entry.3 && entry.2 >= entry.1 {
+                entry.3 = true;
+                delta += entry.0;
+            }
+        }
+        self.freed += delta;
+        delta
+    }
+}
+
+/// Bytes released by deleting every target in `targets` together.
+pub fn freed_for_targets(targets: &[DeletionTarget]) -> u64 {
+    let mut acc = FreedAccumulator::default();
+    for target in targets {
+        acc.add(target);
+    }
+    acc.freed
 }
 
 #[derive(Default)]
@@ -86,6 +132,7 @@ where
             .store(targets.len() as u64, Ordering::Relaxed);
     }
     let mut outcome = DeletionOutcome::default();
+    let mut freed_acc = FreedAccumulator::default();
     for target in targets {
         if let Some(progress) = progress {
             progress.set_current(&target.path);
@@ -93,11 +140,15 @@ where
         match remove(&target.path) {
             Ok(()) => {
                 outcome.removed_indices.push(target.index);
-                outcome.freed += target.size;
+                // Freed accumulates over the succeeded set so a shared
+                // inode counts exactly when its last link holder is deleted,
+                // and never for a target whose deletion failed.
+                let delta = freed_acc.add(target);
                 if let Some(progress) = progress {
                     progress.done.fetch_add(1, Ordering::Relaxed);
-                    progress.freed.fetch_add(target.size, Ordering::Relaxed);
+                    progress.freed.fetch_add(delta, Ordering::Relaxed);
                 }
+                outcome.freed = freed_acc.freed;
             }
             Err(e) => {
                 outcome
@@ -174,12 +225,14 @@ mod tests {
                 index: 1,
                 path: PathBuf::from("/root/a/node_modules"),
                 size: 100,
+                shared_inodes: Default::default(),
                 requires_confirm: false,
             },
             DeletionTarget {
                 index: 3,
                 path: PathBuf::from("/root/b/target"),
                 size: 300,
+                shared_inodes: Default::default(),
                 requires_confirm: false,
             },
         ]
@@ -208,6 +261,7 @@ mod tests {
             index: 0,
             path: dir.clone(),
             size: 4,
+            shared_inodes: Default::default(),
             requires_confirm: false,
         };
         let mut run = DeletionRun::start(vec![target]);
@@ -253,5 +307,85 @@ mod tests {
         assert_eq!(outcome.failures.len(), 1);
         assert!(outcome.failures[0].contains("/root/b/target"));
         assert!(outcome.failures[0].contains("denied"));
+    }
+
+    fn shared_target(index: usize, path: &str, links_here: u64, nlink: u64) -> DeletionTarget {
+        let mut shared_inodes = HashMap::new();
+        shared_inodes.insert(
+            (7, 42),
+            crate::scan::SharedInode {
+                bytes: 1000,
+                nlink,
+                links_here,
+            },
+        );
+        DeletionTarget {
+            index,
+            path: PathBuf::from(path),
+            size: 0,
+            shared_inodes,
+            requires_confirm: false,
+        }
+    }
+
+    #[test]
+    fn freed_for_targets_dedupes_multiple_links_of_same_inode() {
+        // One target holding both links of a 1000-byte file frees it once.
+        let one = vec![shared_target(0, "/root/a/node_modules", 2, 2)];
+        assert_eq!(freed_for_targets(&one), 1000);
+        // Two targets each holding one link: alone 0, together 1000 once.
+        let both = vec![
+            shared_target(0, "/root/a/node_modules", 1, 2),
+            shared_target(1, "/root/b/node_modules", 1, 2),
+        ];
+        assert_eq!(freed_for_targets(&both[..1]), 0);
+        assert_eq!(freed_for_targets(&both), 1000);
+        // A third link outside the set (store) keeps it shared.
+        let store = vec![
+            shared_target(0, "/root/a/node_modules", 1, 3),
+            shared_target(1, "/root/b/node_modules", 1, 3),
+        ];
+        assert_eq!(freed_for_targets(&store), 0);
+    }
+
+    #[test]
+    fn deleting_both_link_holders_frees_bytes_on_second() {
+        let targets = vec![
+            shared_target(0, "/root/a/node_modules", 1, 2),
+            shared_target(1, "/root/b/node_modules", 1, 2),
+        ];
+        let progress = DeletionProgress::default();
+        let outcome = execute_with_progress(&targets, |_| Ok(()), Some(&progress));
+        assert_eq!(outcome.freed, 1000);
+        assert_eq!(outcome.removed_indices, vec![0, 1]);
+        let snap = progress.snapshot(Instant::now());
+        assert_eq!(snap.freed, 1000);
+        assert_eq!(snap.done, 2);
+    }
+
+    #[test]
+    fn second_holder_failing_frees_nothing() {
+        let targets = vec![
+            shared_target(0, "/root/a/node_modules", 1, 2),
+            shared_target(1, "/root/b/node_modules", 1, 2),
+        ];
+        let progress = DeletionProgress::default();
+        let outcome = execute_with_progress(
+            &targets,
+            |path| {
+                if path.ends_with("b/node_modules") {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                } else {
+                    Ok(())
+                }
+            },
+            Some(&progress),
+        );
+        assert_eq!(outcome.freed, 0);
+        assert_eq!(outcome.removed_indices, vec![0]);
+        assert_eq!(outcome.failures.len(), 1);
+        let snap = progress.snapshot(Instant::now());
+        assert_eq!(snap.freed, 0, "progress must not overcount shared bytes");
+        assert_eq!(snap.failures, 1);
     }
 }
