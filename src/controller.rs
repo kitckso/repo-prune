@@ -706,7 +706,7 @@ mod tests {
             f.shared_bytes = 1000;
             f.shared_inodes.insert(
                 (7, 42),
-                crate::scan::SharedInode {
+                crate::hardlinks::SharedInode {
                     bytes: 1000,
                     nlink: 2,
                     links_here: 1,

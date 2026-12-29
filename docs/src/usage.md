@@ -41,8 +41,8 @@ repo-prune [OPTIONS] [PATH]
 | `Esc`                      | Clear filter and marks (or quit when nothing is active)             |
 | `q`                        | Quit                                                                |
 
-Marks hidden by an active filter are not deletion targets. Deleting reruns in the background so the
-table stays responsive.
+Marks hidden by an active filter are not deletion targets, and the header reports how many marks are
+hidden. Deleting reruns in the background so the table stays responsive.
 
 `space` deletes without a dialog, except for risky git artifacts: anything included via
 `--include-tracked`, or any artifact not ignored by git inside a git repository, always opens the

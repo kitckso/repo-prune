@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rayon::prelude::*;
 
 use crate::artifacts::{classify, ArtifactKind};
+use crate::hardlinks::SharedInode;
 
 /// Live counters updated by the scanner while it runs.
 #[derive(Default)]
@@ -174,18 +175,6 @@ impl ScanRun {
     }
 }
 
-/// One hardlinked file whose other links may live outside the artifact,
-/// e.g. in a pnpm/bun global store. Deleting the artifact only releases
-/// these bytes once every link is gone.
-#[derive(Debug, Clone, Copy)]
-pub struct SharedInode {
-    pub bytes: u64,
-    /// Total hardlinks to this file on disk at scan time.
-    pub nlink: u64,
-    /// Links inside this artifact.
-    pub links_here: u64,
-}
-
 #[derive(Debug, Clone)]
 pub struct Found {
     pub path: PathBuf,
@@ -211,61 +200,11 @@ impl Found {
     /// freed by deleting this artifact alone. Call only after a confirmed
     /// successful deletion.
     pub fn forget_deleted_links(&mut self, deleted: &Found) {
-        for (key, gone) in &deleted.shared_inodes {
-            let promote = match self.shared_inodes.get_mut(key) {
-                Some(entry) => {
-                    entry.nlink = entry.nlink.saturating_sub(gone.links_here);
-                    entry.links_here >= entry.nlink
-                }
-                None => false,
-            };
-            if promote {
-                if let Some(entry) = self.shared_inodes.remove(key) {
-                    self.size += entry.bytes;
-                    self.shared_bytes = self.shared_bytes.saturating_sub(entry.bytes);
-                }
-            }
-        }
+        let promoted =
+            crate::hardlinks::forget_deleted_links(&mut self.shared_inodes, &deleted.shared_inodes);
+        self.size += promoted;
+        self.shared_bytes = self.shared_bytes.saturating_sub(promoted);
     }
-}
-
-/// Bytes released by deleting every artifact in `items` together: each
-/// artifact's own freed bytes, plus shared inodes whose links all live
-/// inside the set.
-pub fn combined_freed<'a>(items: impl Iterator<Item = &'a Found>) -> u64 {
-    let items: Vec<&Found> = items.collect();
-    let own: u64 = items.iter().map(|f| f.size).sum();
-    own + shared_totals(&items)
-        .into_values()
-        .filter(|(bytes, nlink, links)| {
-            let _ = bytes;
-            links >= nlink
-        })
-        .map(|(bytes, _, _)| bytes)
-        .sum::<u64>()
-}
-
-/// Bytes that stay on disk even after deleting every artifact in `items`,
-/// because a link outside the set (e.g. a package-manager store) remains.
-pub fn combined_shared<'a>(items: impl Iterator<Item = &'a Found>) -> u64 {
-    let items: Vec<&Found> = items.collect();
-    shared_totals(&items)
-        .into_values()
-        .filter(|(_, nlink, links)| links < nlink)
-        .map(|(bytes, _, _)| bytes)
-        .sum()
-}
-
-/// (bytes, nlink, links inside the set) per shared inode across `items`.
-fn shared_totals(items: &[&Found]) -> HashMap<(u64, u64), (u64, u64, u64)> {
-    let mut totals: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
-    for found in items {
-        for (key, inode) in &found.shared_inodes {
-            let entry = totals.entry(*key).or_insert((inode.bytes, inode.nlink, 0));
-            entry.2 += inode.links_here;
-        }
-    }
-    totals
 }
 
 #[derive(Debug, Clone, Default)]
@@ -849,8 +788,8 @@ mod tests {
             assert_eq!(f.size, 0);
             assert_eq!(f.shared_bytes, 1000);
         }
-        assert_eq!(combined_freed(found.iter()), 1000);
-        assert_eq!(combined_freed(found.iter().take(1)), 0);
+        assert_eq!(crate::hardlinks::combined_freed(found.iter()), 1000);
+        assert_eq!(crate::hardlinks::combined_freed(found.iter().take(1)), 0);
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -871,8 +810,8 @@ mod tests {
 
         let found = scan_with_progress(&root, &ScanOptions::default(), &ScanProgress::default());
         assert_eq!(found.len(), 2);
-        assert_eq!(combined_freed(found.iter()), 0);
-        assert_eq!(combined_shared(found.iter()), 1000);
+        assert_eq!(crate::hardlinks::combined_freed(found.iter()), 0);
+        assert_eq!(crate::hardlinks::combined_shared(found.iter()), 1000);
 
         fs::remove_dir_all(&root).unwrap();
     }

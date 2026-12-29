@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::artifacts::all_kinds;
-use crate::scan::{combined_freed, combined_shared, Found};
+use crate::hardlinks::{combined_freed, combined_shared};
+use crate::scan::Found;
 use crate::util::{format_date, human_duration, human_size, json_escape, unix_seconds};
 
 pub fn render_types() -> String {
@@ -257,7 +258,7 @@ mod tests {
         f.shared_bytes = 1000;
         f.shared_inodes.insert(
             (7, 42),
-            crate::scan::SharedInode {
+            crate::hardlinks::SharedInode {
                 bytes: 1000,
                 nlink: 3,
                 links_here: 1,

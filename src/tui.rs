@@ -88,6 +88,20 @@ impl Tui {
         let session = self.controller.session();
         let total = session.total_size();
         let marked = session.visible_marked_count();
+        let hidden_marked = session.hidden_marked_count();
+        let marked_text = if marked > 0 {
+            format!(
+                " total  ·  {marked} marked ({})",
+                human_size(session.marked_size())
+            )
+        } else {
+            format!(" total  ·  {marked} marked")
+        };
+        let marked_text = if hidden_marked > 0 {
+            format!("{marked_text} · {hidden_marked} hidden")
+        } else {
+            marked_text
+        };
         let title = Line::from(vec![
             Span::styled(
                 " repo-prune ",
@@ -104,14 +118,7 @@ impl Tui {
             Span::raw(format!(" {} artifact(s)", session.len())),
             Span::raw("  ·  "),
             Span::styled(human_size(total), Style::default().fg(Color::Yellow)),
-            Span::raw(if marked > 0 {
-                format!(
-                    " total  ·  {marked} marked ({})",
-                    human_size(session.marked_size())
-                )
-            } else {
-                format!(" total  ·  {marked} marked")
-            }),
+            Span::raw(marked_text),
             Span::raw("  ·  "),
             Span::styled(
                 format!("freed {}", human_size(session.freed())),
@@ -671,6 +678,37 @@ mod tests {
     }
 
     #[test]
+    fn header_reports_marks_hidden_by_filter() {
+        let mut controller = Controller::with_found(
+            PathBuf::from("/root"),
+            vec![found("/root/a/node_modules"), found("/root/b/target")],
+            crate::scan::ScanOptions::default(),
+            false,
+            false,
+        );
+        controller.handle_key(Key::Char('m'));
+        controller.handle_key(Key::Down);
+        controller.handle_key(Key::Char('m'));
+        controller.handle_key(Key::Char('/'));
+        for ch in "a/".chars() {
+            controller.handle_key(Key::Char(ch));
+        }
+        controller.handle_key(Key::Enter);
+        let mut tui = Tui {
+            controller,
+            table_state: TableState::default(),
+        };
+        let backend = TestBackend::new(160, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| tui.draw(f)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("1 marked (10 B) · 1 hidden"),
+            "hidden marks missing from header:\n{text}"
+        );
+    }
+
+    #[test]
     fn shared_row_and_marked_total_render_in_full() {
         let shared = |path: &str| {
             let mut f = found(path);
@@ -678,7 +716,7 @@ mod tests {
             f.shared_bytes = 1023 * 1024;
             f.shared_inodes.insert(
                 (7, 42),
-                crate::scan::SharedInode {
+                crate::hardlinks::SharedInode {
                     bytes: 1023 * 1024,
                     nlink: 2,
                     links_here: 1,

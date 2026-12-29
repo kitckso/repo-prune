@@ -1,6 +1,7 @@
 mod artifacts;
 mod controller;
 mod deletion;
+mod hardlinks;
 mod report;
 mod scan;
 mod session;
@@ -16,6 +17,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 
 use crate::deletion::{DeletionRun, DeletionStatus, DeletionTarget};
+use crate::hardlinks::combined_freed;
 use crate::scan::{Found, ScanOptions, ScanOutcome, ScanRun};
 use crate::session::Sort;
 use crate::util::{human_duration, human_size};
@@ -173,6 +175,18 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn delete_size_text(found: &Found) -> String {
+    if found.shared_bytes > 0 {
+        format!(
+            "{} (+{} shared)",
+            human_size(found.size),
+            human_size(found.shared_bytes)
+        )
+    } else {
+        human_size(found.size)
+    }
+}
+
 fn run_delete(found: &[Found], dry_run: bool, force: bool) -> Result<()> {
     if found.is_empty() {
         println!("No removable artifacts found.");
@@ -189,11 +203,11 @@ fn run_delete(found: &[Found], dry_run: bool, force: bool) -> Result<()> {
         );
     }
     if dry_run {
-        let total = crate::scan::combined_freed(found.iter());
+        let total = combined_freed(found.iter());
         for f in found {
             println!(
                 "would delete {:<10} {}",
-                human_size(f.size),
+                delete_size_text(f),
                 f.path.display()
             );
         }
@@ -256,7 +270,7 @@ fn run_delete(found: &[Found], dry_run: bool, force: bool) -> Result<()> {
     };
     for &index in &outcome.removed_indices {
         let f = &found[index];
-        println!("deleted {:<10} {}", human_size(f.size), f.path.display());
+        println!("deleted {:<10} {}", delete_size_text(f), f.path.display());
     }
     if !outcome.failures.is_empty() {
         for failure in &outcome.failures {
@@ -335,6 +349,22 @@ mod tests {
         };
         assert!(run_delete(std::slice::from_ref(&found), false, false).is_err());
         assert!(run_delete(&[found], true, false).is_ok());
+    }
+
+    #[test]
+    fn delete_size_text_includes_shared_bytes() {
+        let mut found = Found {
+            path: PathBuf::from("/nonexistent/node_modules"),
+            kind: crate::artifacts::NODE_MODULES,
+            size: 0,
+            shared_bytes: 1024,
+            shared_inodes: Default::default(),
+            modified: None,
+            requires_confirm: false,
+        };
+        assert_eq!(delete_size_text(&found), "0 B (+1.0 KB shared)");
+        found.shared_bytes = 0;
+        assert_eq!(delete_size_text(&found), "0 B");
     }
 
     #[test]
