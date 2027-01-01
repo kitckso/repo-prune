@@ -3,9 +3,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild assets for
+        required: true
+        default: v0.2.0
 
 jobs:
   publish:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -20,20 +27,26 @@ jobs:
 
   create-release:
     needs: publish
-    if: needs.publish.result == 'success'
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && needs.publish.result == 'success'
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: write
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             asset: repo-prune-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: repo-prune-linux-aarch64
           - os: macos-latest
             asset: repo-prune-macos-aarch64
+          - os: macos-15-intel
+            asset: repo-prune-macos-x86_64
           - os: windows-latest
             asset: repo-prune-windows-x86_64.exe
-
+          - os: windows-11-arm
+            asset: repo-prune-windows-aarch64.exe
     steps:
       - uses: actions/checkout@v7
 
@@ -56,3 +69,43 @@ jobs:
         with:
           files: ${{ matrix.asset }}
           body: See [CHANGELOG.md](https://github.com/kitckso/repo-prune/blob/main/CHANGELOG.md) for details.
+
+  rebuild-assets:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: repo-prune-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: repo-prune-linux-aarch64
+          - os: macos-latest
+            asset: repo-prune-macos-aarch64
+          - os: macos-15-intel
+            asset: repo-prune-macos-x86_64
+          - os: windows-latest
+            asset: repo-prune-windows-x86_64.exe
+          - os: windows-11-arm
+            asset: repo-prune-windows-aarch64.exe
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Build release binary
+        run: cargo build --release
+      - name: Rename binary (unix)
+        if: runner.os != 'Windows'
+        run: cp target/release/repo-prune "${{ matrix.asset }}"
+      - name: Rename binary (windows)
+        if: runner.os == 'Windows'
+        run: Copy-Item target/release/repo-prune.exe "${{ matrix.asset }}"
+      - name: Upload binary to existing release
+        run: gh release upload "${{ inputs.tag }}" "${{ matrix.asset }}" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
